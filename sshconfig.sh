@@ -168,9 +168,11 @@ add_host() {
     echo "請選擇認證方式:"
     echo "1) 密碼認證 (預設)"
     echo "2) PEM 金鑰認證 (適用於 AWS EC2)"
-    echo "3) 系統預設 SSH 金鑰 (如 ~/.ssh/id_rsa)"
+    echo "3) SSH 金鑰認證"
+    echo "   a) 使用系統預設金鑰 (~/.ssh/id_rsa)"
+    echo "   b) 指定自訂金鑰路徑"
     echo
-    read -p "請選擇 (1-3): " auth_choice
+    read -p "請選擇 (1-3 或 3a/3b): " auth_choice
     if cancel_check "$auth_choice"; then return; fi
     
     local identity_file=""
@@ -204,9 +206,31 @@ add_host() {
             fi
             additional_config="    PasswordAuthentication no"
             ;;
-        3)
-            auth_type="SSH 金鑰"
+        3|3a)
+            auth_type="SSH 金鑰 (預設)"
             echo "將使用系統預設 SSH 金鑰 (通常是 ~/.ssh/id_rsa)"
+            additional_config="    PasswordAuthentication no"
+            ;;
+        3b)
+            auth_type="SSH 金鑰 (自訂)"
+            read -p "SSH 金鑰檔案路徑 (如 ~/.ssh/my-custom-key): " identity_file
+            if cancel_check "$identity_file"; then return; fi
+            
+            if [[ -z "$identity_file" ]]; then
+                echo "SSH 金鑰路徑不能為空"
+                return
+            fi
+            
+            # 展開 ~ 符號
+            identity_file="${identity_file/#\~/$HOME}"
+            if [[ ! -f "$identity_file" ]]; then
+                echo "⚠️  警告: SSH 金鑰檔案 '$identity_file' 不存在"
+                read -p "是否繼續? (y/N): " continue_anyway
+                if [[ ! "$continue_anyway" =~ ^[Yy] ]]; then
+                    echo "已取消新增"
+                    return
+                fi
+            fi
             additional_config="    PasswordAuthentication no"
             ;;
         *)
@@ -252,8 +276,11 @@ add_host() {
             2)
                 echo "🔑 使用 PEM 金鑰認證，無需密碼"
                 ;;
-            3)
-                echo "🔑 使用 SSH 金鑰認證，確保已設定公鑰"
+            3|3a)
+                echo "🔑 使用預設 SSH 金鑰認證，確保已設定公鑰"
+                ;;
+            3b)
+                echo "🔑 使用自訂 SSH 金鑰認證，確保已設定公鑰"
                 ;;
         esac
     else
