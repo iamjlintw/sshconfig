@@ -23,9 +23,10 @@ show_menu() {
     echo "   a) 列出現有金鑰"
     echo "   b) 生成新金鑰"
     echo "   c) 公鑰文檔"
+    echo "   d) PEM 金鑰檢核與修正"
     echo "9) 退出"
     echo
-    echo -n "請輸入選項 (1-9 或 8a/8b/8c): "
+    echo -n "請輸入選項 (1-9 或 8a/8b/8c/8d): "
 }
 
 pause_continue() {
@@ -1047,6 +1048,176 @@ copy_key_to_clipboard() {
     fi
 }
 
+check_fix_pem() {
+    echo "=== PEM / 私鑰格式檢核與修正 ==="
+    echo "(輸入 'cancel' 或 'c' 可取消)"
+    echo
+    echo "常見問題：Windows 傳輸或解壓造成 CRLF 換行、檔尾缺換行、權限過寬，"
+    echo "會讓 ssh 報 'invalid format' 或 'bad permissions'。"
+    echo
+
+    # 選擇金鑰來源
+    local key_file=""
+    echo "請選擇金鑰來源:"
+    echo "1) 從 ~/.ssh 既有金鑰選擇"
+    echo "2) 手動輸入金鑰路徑 (可在 ~/.ssh 之外)"
+    echo
+    read -p "請選擇 (1-2): " src_choice
+    if cancel_check "$src_choice"; then return; fi
+
+    case "$src_choice" in
+        1)
+            local key_files=($(find "$HOME/.ssh" -type f \( -name "id_*" -o -name "*_rsa" -o -name "*_ed25519" -o -name "*_ecdsa" -o -name "*.pem" \) ! -name "*.pub" 2>/dev/null | sort))
+            if [[ ${#key_files[@]} -eq 0 ]]; then
+                echo "沒有找到任何金鑰檔案"
+                return
+            fi
+            for i in "${!key_files[@]}"; do
+                echo "$((i+1))) $(basename "${key_files[$i]}")"
+            done
+            echo
+            read -p "請選擇金鑰編號 (1-${#key_files[@]}): " sel
+            if cancel_check "$sel"; then return; fi
+            if [[ "$sel" =~ ^[0-9]+$ ]] && [[ $sel -ge 1 && $sel -le ${#key_files[@]} ]]; then
+                key_file="${key_files[$((sel-1))]}"
+            else
+                echo "無效的選擇"
+                return
+            fi
+            ;;
+        2|"")
+            read -p "金鑰檔案路徑: " key_file
+            if cancel_check "$key_file"; then return; fi
+            # 展開 ~ 符號
+            key_file="${key_file/#\~/$HOME}"
+            ;;
+        *)
+            echo "無效的選擇"
+            return
+            ;;
+    esac
+
+    if [[ -z "$key_file" || ! -f "$key_file" ]]; then
+        echo "❌ 檔案不存在: $key_file"
+        return
+    fi
+
+    echo
+    echo "🔍 檢核中: $key_file"
+    echo "----------------------------------------"
+
+    local issues=0
+    local has_crlf=false
+    local no_final_newline=false
+    local bad_perms=false
+
+    # 1) 是否為私鑰 / 特殊格式判斷
+    local first_line=$(head -1 "$key_file" 2>/dev/null)
+    if [[ "$first_line" == *"PuTTY-User-Key-File"* ]]; then
+        echo "⚠️  這是 PuTTY (.ppk) 格式，OpenSSH 無法直接使用"
+        echo "   請先轉換: puttygen '$key_file' -O private-openssh -o key_openssh.pem"
+        return
+    fi
+    if [[ "$first_line" != *"PRIVATE KEY"* ]]; then
+        echo "⚠️  開頭不是私鑰標記 (應為 BEGIN ... PRIVATE KEY)"
+        echo "   目前開頭: $first_line"
+        echo "   這可能是公鑰或非金鑰檔案，仍可繼續檢查換行/權限"
+    else
+        echo "✅ 私鑰標記: $first_line"
+    fi
+
+    # 2) CRLF 檢查
+    if LC_ALL=C grep -q $'\r' "$key_file" 2>/dev/null; then
+        echo "❌ 含 CRLF (Windows 換行) — 會導致 invalid format"
+        has_crlf=true
+        ((issues++))
+    else
+        echo "✅ 換行格式: 純 LF"
+    fi
+
+    # 3) 檔尾換行
+    if [[ -n "$(tail -c1 "$key_file")" ]]; then
+        echo "❌ 檔尾缺少換行 — 部分 OpenSSH 版本會判為 invalid format"
+        no_final_newline=true
+        ((issues++))
+    else
+        echo "✅ 檔尾換行: 正常"
+    fi
+
+    # 4) 權限
+    local perms=$(stat -f "%Lp" "$key_file" 2>/dev/null)
+    if [[ "$perms" == "600" || "$perms" == "400" ]]; then
+        echo "✅ 權限: $perms (安全)"
+    else
+        echo "❌ 權限: $perms — 過寬，ssh 會拒用 (應為 600)"
+        bad_perms=true
+        ((issues++))
+    fi
+
+    # 5) 嘗試解析 (以空 passphrase 嘗試，避免卡在密碼輸入)
+    local parse_err=$(ssh-keygen -y -P "" -f "$key_file" 2>&1 >/dev/null)
+    if [[ -z "$parse_err" ]]; then
+        echo "✅ 可被 ssh-keygen 解析"
+    elif echo "$parse_err" | grep -qi "passphrase"; then
+        echo "🔒 金鑰有 passphrase 保護 (格式正常，需密碼才能解析)"
+    else
+        echo "❌ 目前無法解析: $(echo "$parse_err" | head -1)"
+        echo "   (若上方有 CRLF/檔尾問題，修正後通常即可解析)"
+    fi
+
+    echo "----------------------------------------"
+
+    if [[ $issues -eq 0 ]]; then
+        echo "🎉 未發現格式問題，無需修正"
+        return
+    fi
+
+    echo "共發現 $issues 個問題"
+    echo
+    read -p "是否備份並自動修正? (y/N/cancel): " confirm
+    if cancel_check "$confirm"; then return; fi
+    if [[ ! "$confirm" =~ ^[Yy] ]]; then
+        echo "已取消修正"
+        return
+    fi
+
+    # 備份 (沿用工具的 .backup.時間戳 慣例)
+    local backup_file="${key_file}.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$key_file" "$backup_file"
+    echo "✅ 已備份: $backup_file"
+
+    # 修正 CRLF + 檔尾換行
+    if [[ "$has_crlf" == true || "$no_final_newline" == true ]]; then
+        local tmp=$(mktemp)
+        tr -d '\r' < "$key_file" > "$tmp"          # 去除 CR
+        if [[ -n "$(tail -c1 "$tmp")" ]]; then      # 補檔尾換行
+            printf '\n' >> "$tmp"
+        fi
+        cat "$tmp" > "$key_file"
+        rm -f "$tmp"
+        echo "✅ 已修正換行格式 (CRLF→LF、補檔尾換行)"
+    fi
+
+    # 修正權限
+    if [[ "$bad_perms" == true ]]; then
+        chmod 600 "$key_file"
+        echo "✅ 已修正權限為 600"
+    fi
+
+    # 重新驗證
+    echo
+    echo "🔍 重新驗證..."
+    local re_err=$(ssh-keygen -y -P "" -f "$key_file" 2>&1 >/dev/null)
+    if [[ -z "$re_err" ]]; then
+        echo "✅ 修正完成，金鑰格式正確，可正常使用"
+    elif echo "$re_err" | grep -qi "passphrase"; then
+        echo "✅ 格式已修正 (金鑰有 passphrase 保護，屬正常)"
+    else
+        echo "⚠️  仍無法解析: $(echo "$re_err" | head -1)"
+        echo "   可能是金鑰內容本身損壞，原檔已備份於: $backup_file"
+    fi
+}
+
 manage_ssh_keys() {
     echo "=== SSH 金鑰管理 ==="
     echo "(輸入 'cancel' 或 'c' 可取消)"
@@ -1055,10 +1226,11 @@ manage_ssh_keys() {
     echo "1) 列出現有金鑰"
     echo "2) 生成新金鑰"
     echo "3) 公鑰文檔"
+    echo "4) PEM 金鑰檢核與修正"
     echo
-    read -p "請選擇 (1-3): " key_action
+    read -p "請選擇 (1-4): " key_action
     if cancel_check "$key_action"; then return; fi
-    
+
     case "$key_action" in
         1|"")
             list_ssh_keys
@@ -1068,6 +1240,9 @@ manage_ssh_keys() {
             ;;
         3)
             export_public_keys
+            ;;
+        4)
+            check_fix_pem
             ;;
         *)
             echo "無效的選擇"
@@ -1350,7 +1525,7 @@ main() {
                 test_connection
                 pause_continue
                 ;;
-            8|8a|8b|8c)
+            8|8a|8b|8c|8d)
                 show_banner
                 if [[ "$choice" == "8a" ]]; then
                     list_ssh_keys
@@ -1358,6 +1533,8 @@ main() {
                     generate_ssh_key
                 elif [[ "$choice" == "8c" ]]; then
                     export_public_keys
+                elif [[ "$choice" == "8d" ]]; then
+                    check_fix_pem
                 else
                     manage_ssh_keys
                 fi

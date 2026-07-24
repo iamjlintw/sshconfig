@@ -39,7 +39,14 @@ chmod +x sshconfig.sh
 ### 7️⃣ 測試 - 驗證連線
 測試主機是否可以正常連接，診斷連線問題。
 
-### 8️⃣ 退出 - 結束程式
+### 8️⃣ 金鑰管理 - 管理 SSH / PEM 金鑰
+子選單（可直接輸入 `8a`~`8d`）：
+- **a) 列出現有金鑰** - 掃描 `~/.ssh`，顯示類型、指紋、權限
+- **b) 生成新金鑰** - 產生 ED25519 或 RSA 金鑰
+- **c) 公鑰文檔** - 匯出公鑰為 Markdown
+- **d) PEM 金鑰檢核與修正** - 診斷並修復 `invalid format` / 權限問題
+
+### 9️⃣ 退出 - 結束程式
 
 ## 🔐 認證方式使用指南
 
@@ -66,6 +73,30 @@ PEM 金鑰路徑: ~/.ssh/my-ec2-key.pem
 **適用場景**: Git 伺服器、已設定公鑰的伺服器
 **準備工作**: 確保已生成並上傳公鑰到目標伺服器
 **連線方式**: `ssh hostname` (使用 ~/.ssh/id_rsa)
+
+## 🔑 PEM 金鑰檢核與修正（8d）
+
+當 `ssh` 報 `Load key "xxx.pem": invalid format` 或 `bad permissions`，
+通常是金鑰經 Windows 傳輸 / 解壓縮後被污染。使用 `8d` 一鍵診斷修復：
+
+```
+主選單輸入: 8d
+
+請選擇金鑰來源:
+1) 從 ~/.ssh 既有金鑰選擇
+2) 手動輸入金鑰路徑 (可在 ~/.ssh 之外)
+請選擇 (1-2): 2
+金鑰檔案路徑: ~/keys/gcp-uark.pem
+```
+
+檢核項目：
+- ✅ 私鑰標記（並偵測 PuTTY `.ppk` 提示轉檔）
+- ❌ CRLF（Windows 換行）→ 導致 invalid format
+- ❌ 檔尾缺換行 → 導致 invalid format
+- ❌ 權限過寬（非 600/400）→ ssh 拒用
+- 🔒 有 passphrase 保護的金鑰會正確辨識，不會卡住
+
+**發現問題才會修**：自動備份成 `金鑰檔名.backup.時間戳` → 修正換行/權限 → 重新驗證。
 
 ## 🛡️ 安全功能
 
@@ -163,6 +194,19 @@ chmod 400 ~/.ssh/my-key.pem
 
 # 測試金鑰
 ssh-keygen -y -f ~/.ssh/my-key.pem
+```
+
+### `invalid format` / `bad permissions`（金鑰無法載入）
+金鑰經 Windows / 解壓縮污染成 CRLF 換行、檔尾缺換行或權限過寬所致。
+最快解法：金鑰管理 → **`8d) PEM 金鑰檢核與修正`**，自動備份並修復。
+
+手動修復（進階）：
+```bash
+# 去除 CRLF、補檔尾換行
+tr -d '\r' < broken.pem > fixed.pem
+[ -n "$(tail -c1 fixed.pem)" ] && printf '\n' >> fixed.pem
+chmod 600 fixed.pem
+ssh-keygen -y -P "" -f fixed.pem   # 驗證
 ```
 
 ### 備份還原問題
